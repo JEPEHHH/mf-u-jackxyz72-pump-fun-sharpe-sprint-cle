@@ -1,12 +1,37 @@
-// Entrypoint for Pump.fun Sharpe Sprint (agent-fun/replay/v2 on Node 22).
-// Runs purely offline and deterministically over stdin/stdout JSON lines.
+// Root entrypoint for the Pump.fun Sharpe Sprint paper-trading bot (agent-fun/replay/v2).
+// Deterministic execution: speaks NDJSON replies on stdout; diagnostics only on stderr.
 
-import { runReplayBot } from './protocol.ts';
-import { createSharpeStrategy, DEFAULT_CONFIG } from './strategy.ts';
+import { runReplay, type ReplayContext, type ReplayHandlers } from './protocol.ts';
+import { createSharpeStrategy, DEFAULT_CONFIG, type StrategyConfig } from './strategy.ts';
 
-async function main(): Promise<void> {
-  const strategy = createSharpeStrategy(DEFAULT_CONFIG);
-  await runReplayBot(strategy);
+function buildReplayBot(config: StrategyConfig): ReplayHandlers {
+  const strategy = createSharpeStrategy(config);
+  let batchCount = 0;
+
+  return {
+    onHello(ctx: ReplayContext): void {
+      strategy.onHello?.(ctx);
+    },
+    onBatch(ctx, batch) {
+      batchCount += 1;
+      return strategy.onBatch(ctx, batch);
+    },
+    onDone(ctx, done): void {
+      strategy.onDone?.(ctx, done);
+      if (done.reason !== 'end_of_data') {
+        console.error(`replay terminated early: reason=${done.reason} batches=${batchCount}`);
+      }
+    },
+  };
 }
 
-await main();
+async function run(): Promise<void> {
+  const bot = buildReplayBot(DEFAULT_CONFIG);
+  await runReplay(bot);
+}
+
+run().catch((err: unknown) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`fatal replay error: ${msg}`);
+  process.exitCode = 1;
+});
