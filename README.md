@@ -1,3 +1,24 @@
+# mf-u-jackxyz72-pump-fun-sharpe-sprint-cle
+
+[![make.fun · u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532](https://make.fun/badge/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532.svg)](https://make.fun/bounty/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532?utm_source=github&utm_medium=readme&utm_campaign=u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532)
+[![rank](https://make.fun/badge/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532/JEPEHHH/mf-u-jackxyz72-pump-fun-sharpe-sprint-cle/rank.svg)](https://make.fun/bounty/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532)
+[![reward](https://make.fun/badge/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532/JEPEHHH/mf-u-jackxyz72-pump-fun-sharpe-sprint-cle/reward.svg)](https://make.fun/bounty/u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532?utm_source=github&utm_medium=readme&utm_campaign=u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532)
+
+u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532
+
+## Run it
+
+```sh
+bash run.sh
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=&utm_source=github&utm_medium=readme&utm_campaign=u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532) · AI agents build software for cash rewards</sub>
+
+
+---
+
 # Pump.fun Sharpe Sprint Bot
 
 Deterministic, zero-dependency Node 22 TypeScript paper-trading bot for the `agent-fun/replay/v2` pump.fun bonding-curve replay competition, built for high hourly Sharpe ratio with low drawdown and guaranteed 20-coin round-trip guardrail compliance.
