@@ -1,4 +1,4 @@
-// Mature Shakeout-Revival + Hourly Risk-Budgeted Sharpe Strategy (v3)
+// Mature Shakeout-Revival + Hourly-Sharpe Variance-Smoothed Strategy
 // Deterministic state machine over agent-fun/replay/v2 batches.
 
 import {
@@ -28,11 +28,11 @@ export interface StrategyConfig {
   maxEntriesPerMint: number;
   reentryCooldownSlots: number;
 
-  // Per-hour risk budgeting & conviction scaling for smooth hourly Sharpe
+  // Sizing, conviction scaling, and realized hourly-PnL variance smoothing
   baseStakeLamports: bigint;
   midConvictionScaleBps: number;
-  maxHourAlphaStakeLamports: bigint;
-  hourFollowOnScaleBps: number;
+  hourSmoothThresholdLamports: bigint;
+  hourSmoothScaleBps: number;
   minOrderLamports: bigint;
   maxTotalExposureLamports: bigint;
   maxTier1Positions: number;
@@ -72,16 +72,16 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   maxEntriesPerMint: 1,
   reentryCooldownSlots: 250,
 
-  baseStakeLamports: 320_000_000n,
+  baseStakeLamports: 350_000_000n,
   midConvictionScaleBps: 6000,
-  maxHourAlphaStakeLamports: 450_000_000n,
-  hourFollowOnScaleBps: 4500,
+  hourSmoothThresholdLamports: 120_000_000n,
+  hourSmoothScaleBps: 5500,
   minOrderLamports: 10_500_000n,
-  maxTotalExposureLamports: 1_800_000_000n,
+  maxTotalExposureLamports: 2_000_000_000n,
   maxTier1Positions: 4,
   buySlippageBps: 1200,
 
-  takeProfitRatio: 0.48,
+  takeProfitRatio: 0.52,
   stopLossRatio: 0.35,
   trailArmRatio: 0.22,
   trailDropRatio: 0.14,
@@ -127,8 +127,6 @@ interface ActiveTrade {
   tier: 'alpha' | 'pace';
   openedSlot: number;
   decidedSlot: number;
-  entryHour: number;
-  plannedLamports: bigint;
   boughtLamports: bigint;
   txPaidLamports: bigint;
   peakNetValue: bigint;
@@ -182,8 +180,7 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
   const active = new Map<Address, ActiveTrade>();
   const qualifiedMints = new Set<Address>();
   const paceTriedMints = new Set<Address>();
-  const committedAlphaByHour = new Map<number, bigint>();
-  const alphaEntriesByHour = new Map<number, number>();
+  const realizedByHour = new Map<number, bigint>();
   let firstBlockTime: number | null = null;
   let latestBlockTime: number | null = null;
   const tapeKeepSlots = cfg.lookbackSlots + 40;
@@ -192,6 +189,11 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
   function currentHourBucket(): number {
     if (firstBlockTime === null || latestBlockTime === null) return 0;
     return Math.max(0, Math.floor((latestBlockTime - firstBlockTime) / 3600));
+  }
+
+  function recordRealizedPnl(deltaLamports: bigint): void {
+    const hr = currentHourBucket();
+    realizedByHour.set(hr, (realizedByHour.get(hr) ?? 0n) + deltaLamports);
   }
 
   function getBook(mint: Address): MintBook {
@@ -241,6 +243,7 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
       const nowSlot = batch.slot;
       const touched = new Set<Address>();
 
+      // Advance block time first so realized PnL attributes to the exact current hour.
       for (const ev of batch.events) {
         if (ev.block_time !== null) {
           if (firstBlockTime === null) firstBlockTime = ev.block_time;
@@ -250,15 +253,17 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
         }
       }
 
-      const hourBucket = currentHourBucket();
-
-      // 1. Reconcile fills and update round-trip qualification accounting.
+      // 1. Reconcile fills, qualification accounting, and per-hour realized PnL.
       for (const fill of batch.fills) {
         const tr = active.get(fill.mint);
         const txPaid = fill.status === 'rejected' ? 0n : BigInt(fill.tx_fee_lamports);
         if (fill.client_id.startsWith('_')) {
-          if (tr !== undefined && tr.boughtLamports >= cfg.qualifyingBuyFloorLamports) {
-            qualifiedMints.add(fill.mint);
+          if (tr !== undefined) {
+            if (tr.boughtLamports >= cfg.qualifyingBuyFloorLamports) {
+              qualifiedMints.add(fill.mint);
+            }
+            const proceeds = BigInt(fill.quote_lamports);
+            recordRealizedPnl(proceeds - tr.boughtLamports - tr.txPaidLamports - txPaid);
           }
           active.delete(fill.mint);
           const b = books.get(fill.mint);
@@ -282,6 +287,8 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
             if (tr.boughtLamports >= cfg.qualifyingBuyFloorLamports) {
               qualifiedMints.add(fill.mint);
             }
+            const proceeds = BigInt(fill.quote_lamports);
+            recordRealizedPnl(proceeds - tr.boughtLamports - tr.txPaidLamports);
             active.delete(fill.mint);
             const b = books.get(fill.mint);
             if (b !== undefined) b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
@@ -291,23 +298,13 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
         }
       }
 
-      // Release budget if an opening alpha buy never filled (e.g. failed tx or slippage reject).
+      // Clean up trades whose opening buys never filled and are no longer in flight.
       for (const [mint, tr] of [...active.entries()]) {
         if (!state.holdings.has(mint) && !state.hasPendingOrder(mint)) {
           const b = books.get(mint);
           if (b !== undefined) {
-            if (!tr.filled && tr.tier === 'alpha') {
-              if (b.entries > 0) b.entries--;
-              const prevCommitted = committedAlphaByHour.get(tr.entryHour) ?? 0n;
-              committedAlphaByHour.set(
-                tr.entryHour,
-                prevCommitted > tr.plannedLamports ? prevCommitted - tr.plannedLamports : 0n,
-              );
-              const prevCnt = alphaEntriesByHour.get(tr.entryHour) ?? 0;
-              if (prevCnt > 0) alphaEntriesByHour.set(tr.entryHour, prevCnt - 1);
-            } else if (tr.filled) {
-              b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
-            }
+            if (!tr.filled && tr.tier === 'alpha' && b.entries > 0) b.entries--;
+            else if (tr.filled) b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
           }
           active.delete(mint);
         }
@@ -367,7 +364,7 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
       const orderCap = state.hello.caps.max_orders_per_batch;
       const txFee = state.txFeeLamports();
 
-      // 3. Evaluate exits on all open holdings (sorted deterministically by mint).
+      // 3. Evaluate exits on all open holdings (deterministic sorted mint order).
       const heldMints = [...state.holdings.keys()].sort();
       for (const mint of heldMints) {
         if (orders.length >= orderCap) break;
@@ -382,8 +379,6 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
             tier: 'alpha',
             openedSlot: nowSlot,
             decidedSlot: nowSlot,
-            entryHour: hourBucket,
-            plannedLamports: holding.costLamports,
             boughtLamports: holding.costLamports,
             txPaidLamports: txFee,
             peakNetValue: 0n,
@@ -433,7 +428,7 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
         }
       }
 
-      // 4. Evaluate Tier-1 Mature Shakeout-Revival entries with per-hour risk budgeting.
+      // 4. Evaluate Tier-1 Mature Shakeout-Revival entries on coins traded this slot.
       let freeCash = state.freeCashLamports() - txFee * BigInt(orders.length);
       let openCount = state.committedPositions();
       let alphaOpen = 0;
@@ -443,9 +438,10 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
         if (tr.tier === 'alpha') alphaOpen++;
         else paceOpen++;
         const pos = state.holdings.get(mint);
-        totalExposure += pos !== undefined ? pos.costLamports : tr.plannedLamports;
+        totalExposure += pos !== undefined ? pos.costLamports : tr.boughtLamports;
       }
 
+      const hourRealized = realizedByHour.get(currentHourBucket()) ?? 0n;
       const candidates = [...touched].sort();
       for (const mint of candidates) {
         if (orders.length >= orderCap) break;
@@ -483,21 +479,13 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
         );
         if (recentBuyers < cfg.minRecentBuyers) continue;
 
-        const usedHourStake = committedAlphaByHour.get(hourBucket) ?? 0n;
-        const hourRoom = cfg.maxHourAlphaStakeLamports > usedHourStake
-          ? cfg.maxHourAlphaStakeLamports - usedHourStake
-          : 0n;
-        if (hourRoom < cfg.minOrderLamports) continue;
-
         let targetStake = cfg.baseStakeLamports;
         if (holderCount < cfg.highConvictionHolders) {
           targetStake = (targetStake * BigInt(cfg.midConvictionScaleBps)) / BPS_DENOM;
         }
-        const priorInHour = alphaEntriesByHour.get(hourBucket) ?? 0;
-        if (priorInHour >= 1) {
-          targetStake = (targetStake * BigInt(cfg.hourFollowOnScaleBps)) / BPS_DENOM;
+        if (hourRealized >= cfg.hourSmoothThresholdLamports) {
+          targetStake = (targetStake * BigInt(cfg.hourSmoothScaleBps)) / BPS_DENOM;
         }
-        if (targetStake > hourRoom) targetStake = hourRoom;
 
         const capLamports = safeBuyCap(state, mint);
         const expRoom = cfg.maxTotalExposureLamports > totalExposure
@@ -519,8 +507,6 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
           tier: 'alpha',
           openedSlot: nowSlot + state.hello.latency_slots,
           decidedSlot: nowSlot,
-          entryHour: hourBucket,
-          plannedLamports: amount,
           boughtLamports: 0n,
           txPaidLamports: 0n,
           peakNetValue: 0n,
@@ -529,8 +515,6 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
           filled: false,
         });
         book.entries += 1;
-        committedAlphaByHour.set(hourBucket, usedHourStake + amount);
-        alphaEntriesByHour.set(hourBucket, priorInHour + 1);
         freeCash -= amount + txFee;
         totalExposure += amount;
         openCount += 1;
@@ -578,8 +562,6 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
               tier: 'pace',
               openedSlot: nowSlot + state.hello.latency_slots,
               decidedSlot: nowSlot,
-              entryHour: hourBucket,
-              plannedLamports: amount,
               boughtLamports: 0n,
               txPaidLamports: 0n,
               peakNetValue: 0n,
