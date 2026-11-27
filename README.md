@@ -4,15 +4,13 @@ Deterministic, offline, zero-dependency TypeScript paper-trading bot for the `ag
 
 ## Architecture
 
-- [`main.ts`](main.ts): Node 22 entrypoint reading `agent-fun/replay/v2` JSON lines from `stdin` and writing deterministic order replies to `stdout`.
-- [`protocol.ts`](protocol.ts): Minimal wire protocol handler and `ReplayState` tracker (reserves, holdings, pending orders, fee accounting, and batch caps).
+- [`main.ts`](main.ts): Node 22 entrypoint reading `agent-fun/replay/v2` JSON lines from `stdin` and emitting deterministic order replies to `stdout`.
+- [`protocol.ts`](protocol.ts): Minimal wire protocol runtime and `ReplayState` tracker (bonding-curve reserves, holdings, pending orders, fee accounting, and batch caps).
 - [`strategy.ts`](strategy.ts): Two-tier hourly-Sharpe strategy:
-  1. **Mature Shakeout-Revival Alpha**: Tracks per-mint active holder dispersion, all-time high drawdown, and rolling return momentum to capture second-wave revivals on mature, widely held bonding curves with bounded exposure and asymmetric take-profit / catastrophe stop / time-stop exits.
-  2. **Guardrail Pacing**: Smoothly ensures at least 20 distinct qualifying round trips (`>= 0.01 SOL` buy spend each) inside any 6-hour replay window using small, liquid participation trades that deactivate once the target count is reached.
+  1. **Mature Shakeout-Revival Alpha**: Identifies mature, widely held bonding curves experiencing active multi-buyer second-wave revivals after an initial drawdown from all-time high. Uses per-hour risk budgeting, conviction-tiered sizing, and asymmetric exits (take-profit, trailing profit lock, catastrophe stop, and time stop) to maximize hourly Sharpe ratio while suppressing single-hour variance.
+  2. **Guardrail Pacing**: Smoothly reaches at least 24 distinct qualifying round-trip mints (`>= 0.01 SOL` buy spend each) within 4.5 hours using small, liquid participation trades, guaranteeing compliance with the 20-coin guardrail in any 6-hour replay window and deactivating once satisfied.
 
-## Verification
-
-Run the bot locally against the competition kit (offline, no dependencies):
+## Local Verification
 
 ```bash
 node ../u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532-kit/cli/makefun.mjs grade-local \
