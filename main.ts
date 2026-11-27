@@ -1,44 +1,73 @@
-// Entrypoint for Pump.fun Sharpe Sprint (agent-fun/replay/v2 on Node 22).
-// Runs offline and deterministically over stdin/stdout JSON lines.
+// Root entrypoint for the Pump.fun Sharpe Sprint paper-trading bot (agent-fun/replay/v2).
+// Deterministic execution: speaks NDJSON replies on stdout; diagnostics only on stderr.
 
-import {
-  runReplayBot,
-  type BatchMessage,
-  type DoneMessage,
-  type OrderIntent,
-  type ReplayState,
-  type ReplayStrategy,
-} from './protocol.ts';
+import { runReplay, type ReplayContext, type ReplayHandlers } from './protocol.ts';
 import { createSharpeStrategy, DEFAULT_CONFIG, type StrategyConfig } from './strategy.ts';
 
-function createConfiguredBot(config: StrategyConfig = DEFAULT_CONFIG): ReplayStrategy {
-  const inner = createSharpeStrategy(config);
-  let processedBatches = 0;
+function validateConfig(config: StrategyConfig): void {
+  if (config.magnetMinRqSol >= config.magnetMaxRqSol) {
+    throw new Error('Invalid magnet reserve bounds');
+  }
+  if (config.pullbackMinRqSol >= config.pullbackMaxRqSol) {
+    throw new Error('Invalid pullback reserve bounds');
+  }
+  if (config.rewardMinRqSol >= config.rewardMaxRqSol) {
+    throw new Error('Invalid reward reserve bounds');
+  }
+  if (config.guardrailBuyLamports < config.qualifyingBuyFloorLamports) {
+    throw new Error('Guardrail buy size must meet the round-trip floor');
+  }
+  if (config.hourlyGainTaperPct <= 0n || config.hourlyGainTaperPct > 100n) {
+    throw new Error('Hourly gain taper percentage must be in (0, 100]');
+  }
+}
+
+interface RuntimeMetrics {
+  batches: number;
+  orders: number;
+  lastSlot: number;
+}
+
+function createRuntimeConfig(): StrategyConfig {
+  const config: StrategyConfig = { ...DEFAULT_CONFIG };
+  validateConfig(config);
+  return config;
+}
+
+function buildReplayBot(config: StrategyConfig): ReplayHandlers {
+  const strategy = createSharpeStrategy(config);
+  const metrics: RuntimeMetrics = { batches: 0, orders: 0, lastSlot: -1 };
 
   return {
-    onHello(state: ReplayState): void {
-      inner.onHello?.(state);
+    onHello(ctx: ReplayContext): void {
+      strategy.onHello?.(ctx);
     },
-    onBatch(state: ReplayState, batch: BatchMessage): OrderIntent[] {
-      processedBatches += 1;
-      return inner.onBatch(state, batch);
+    onBatch(ctx, batch) {
+      metrics.batches += 1;
+      metrics.lastSlot = batch.slot;
+      const orders = strategy.onBatch(ctx, batch);
+      metrics.orders += orders.length;
+      return orders;
     },
-    onDone(state: ReplayState, done: DoneMessage): void {
-      inner.onDone?.(state, done);
+    onDone(ctx, done): void {
+      strategy.onDone?.(ctx, done);
       if (done.reason !== 'end_of_data') {
-        console.error(`replay aborted after ${processedBatches} batches`);
+        console.error(
+          `replay terminated early: reason=${done.reason} batches=${metrics.batches} orders=${metrics.orders} lastSlot=${metrics.lastSlot}`,
+        );
       }
     },
   };
 }
 
 async function run(): Promise<void> {
-  const bot = createConfiguredBot(DEFAULT_CONFIG);
-  await runReplayBot(bot);
+  const config = createRuntimeConfig();
+  const bot = buildReplayBot(config);
+  await runReplay(bot);
 }
 
 run().catch((err: unknown) => {
-  const message = err instanceof Error ? err.message : String(err);
-  console.error(`replay bot error: ${message}`);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`fatal replay error: ${msg}`);
   process.exitCode = 1;
 });

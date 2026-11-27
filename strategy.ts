@@ -1,578 +1,599 @@
-// Mature Shakeout-Revival + Hourly-Sharpe Variance-Smoothed Strategy
-// Deterministic state machine over agent-fun/replay/v2 batches.
+// Risk-Parity Multi-Sleeve Hourly-Sharpe Strategy for pump.fun bonding curves.
+// Combines three weakly-correlated structural alpha sleeves, per-hour upside-variance
+// tapering for hourly Sharpe ratio, and an adaptive 6-hour guardrail pacer:
+//   1. Graduation Magnet: mature curves entering 52-64 SOL real reserves with net buyer inflow.
+//   2. Mature Liquid Pullback: established >= 30 SOL curves pulling back 3-16% from ATH on buyers.
+//   3. Holder-Reward Momentum: mature holder-reward curves (>= 15 SOL) showing organic buy demand.
+//   4. Adaptive Guardrail Pacer: guarantees >= 20 distinct qualifying (>= 0.01 SOL) round trips
+//      within any 6-hour window with minimal variance and fee drag.
+//
+// Strictly deterministic: pure function of harness batches (no clock, no env, no Math.random).
 
 import {
-  BPS_DENOM,
   LAMPORTS_PER_SOL,
-  type Address,
-  type BatchMessage,
-  type CurveMark,
-  type OrderIntent,
-  type ReplayState,
-  type ReplayStrategy,
+  type BatchMsg,
+  type DraftOrder,
+  type ReplayContext,
+  type ReplayHandlers,
 } from './protocol.ts';
 
+export type PositionTier = 'magnet' | 'pullback' | 'reward' | 'pacer';
+
 export interface StrategyConfig {
-  // Tier-1 core alpha: mature wide-holder shakeout revival
-  minAgeSlots: number;
-  minHolders: number;
-  highConvictionHolders: number;
-  minRealQuoteLamports: bigint;
-  maxRealQuoteLamports: bigint;
-  lookbackSlots: number;
-  minLookbackReturn: number;
-  minDrawdownFromAth: number;
-  maxDrawdownFromAth: number;
-  recentBuyerWindowSlots: number;
-  minRecentBuyers: number;
-  maxEntriesPerMint: number;
-  reentryCooldownSlots: number;
+  // Sleeve 1: Near-graduation magnet
+  magnetMinRqSol: number;
+  magnetMaxRqSol: number;
+  magnetMinAgeSlots: number;
+  magnetFlowWindowSlots: number;
+  magnetMinRecentBuyers: number;
+  magnetStakeLamports: bigint;
+  magnetSlipBps: number;
+  magnetTpBps: number;
+  magnetSlBps: number;
+  magnetMaxHoldSlots: number;
 
-  // Sizing, conviction scaling, and realized hourly-PnL variance smoothing
-  baseStakeLamports: bigint;
-  midConvictionScaleBps: number;
-  hourSmoothThresholdLamports: bigint;
-  hourSmoothScaleBps: number;
-  minOrderLamports: bigint;
-  maxTotalExposureLamports: bigint;
-  maxTier1Positions: number;
-  buySlippageBps: number;
+  // Sleeve 2: Mature high-liquidity pullback
+  pullbackMinRqSol: number;
+  pullbackMaxRqSol: number;
+  pullbackMinAgeSlots: number;
+  pullbackMinDd: number;
+  pullbackMaxDd: number;
+  pullbackFlowWindowSlots: number;
+  pullbackMinNetSol: number;
+  pullbackMinRecentBuyers: number;
+  pullbackStakeLamports: bigint;
+  pullbackSlipBps: number;
+  pullbackTpBps: number;
+  pullbackSlBps: number;
+  pullbackMaxHoldSlots: number;
 
-  // Exit rules (evaluated net of curve + tx fees)
-  takeProfitRatio: number;
-  stopLossRatio: number;
-  trailArmRatio: number;
-  trailDropRatio: number;
-  maxHoldSlots: number;
+  // Sleeve 3: Mature holder-reward momentum
+  rewardMinRqSol: number;
+  rewardMaxRqSol: number;
+  rewardMinAgeSlots: number;
+  rewardFlowWindowSlots: number;
+  rewardMinNetSol: number;
+  rewardMinRecentBuyers: number;
+  rewardStakeLamports: bigint;
+  rewardSlipBps: number;
+  rewardTpBps: number;
+  rewardSlBps: number;
+  rewardMaxHoldSlots: number;
 
-  // Tier-2 guardrail pacing (guarantees >= 20 distinct qualifying mints inside 6h windows)
-  targetQualifiedMints: number;
-  paceHorizonSeconds: number;
+  // Sleeve 4: Adaptive guardrail pacer (>= 20 qualifying coins per 6h)
+  guardrailTargetCoins: number;
+  guardrailWindowSecs: number;
+  guardrailWarmupSecs: number;
+  guardrailBuyLamports: bigint;
+  guardrailMinRqSol: number;
+  guardrailMaxRqSol: number;
+  guardrailMinAgeSlots: number;
+  guardrailSlipBps: number;
+  guardrailMaxHoldSlots: number;
+  guardrailTpBps: number;
+  guardrailSlBps: number;
+
+  // Portfolio-level risk & hourly Sharpe variance smoothing
   qualifyingBuyFloorLamports: bigint;
-  paceStakeLamports: bigint;
-  paceMinRealQuoteLamports: bigint;
-  paceMinAgeSlots: number;
-  paceMinHolders: number;
-  paceHoldSlots: number;
-  maxPacePositions: number;
+  capSafetyPct: bigint;
+  maxExposureLamports: bigint;
+  drawdownThrottleBps: number;
+  hourlyGainSoftCapLamports: bigint;
+  hourlyGainTaperPct: bigint;
 }
 
 export const DEFAULT_CONFIG: StrategyConfig = {
-  minAgeSlots: 200,
-  minHolders: 80,
-  highConvictionHolders: 85,
-  minRealQuoteLamports: 3_000_000_000n,
-  maxRealQuoteLamports: 78_000_000_000n,
-  lookbackSlots: 150,
-  minLookbackReturn: 0.45,
-  minDrawdownFromAth: 0.10,
-  maxDrawdownFromAth: 0.90,
-  recentBuyerWindowSlots: 30,
-  minRecentBuyers: 12,
-  maxEntriesPerMint: 1,
-  reentryCooldownSlots: 250,
+  magnetMinRqSol: 52,
+  magnetMaxRqSol: 64,
+  magnetMinAgeSlots: 90,
+  magnetFlowWindowSlots: 30,
+  magnetMinRecentBuyers: 2,
+  magnetStakeLamports: 350_000_000n,
+  magnetSlipBps: 350,
+  magnetTpBps: 3000,
+  magnetSlBps: 1000,
+  magnetMaxHoldSlots: 220,
 
-  baseStakeLamports: 350_000_000n,
-  midConvictionScaleBps: 6000,
-  hourSmoothThresholdLamports: 120_000_000n,
-  hourSmoothScaleBps: 5500,
-  minOrderLamports: 10_500_000n,
-  maxTotalExposureLamports: 2_000_000_000n,
-  maxTier1Positions: 4,
-  buySlippageBps: 1200,
+  pullbackMinRqSol: 30,
+  pullbackMaxRqSol: 51.9,
+  pullbackMinAgeSlots: 600,
+  pullbackMinDd: 0.03,
+  pullbackMaxDd: 0.16,
+  pullbackFlowWindowSlots: 25,
+  pullbackMinNetSol: 0.2,
+  pullbackMinRecentBuyers: 2,
+  pullbackStakeLamports: 240_000_000n,
+  pullbackSlipBps: 250,
+  pullbackTpBps: 2800,
+  pullbackSlBps: 1000,
+  pullbackMaxHoldSlots: 450,
 
-  takeProfitRatio: 0.52,
-  stopLossRatio: 0.35,
-  trailArmRatio: 0.22,
-  trailDropRatio: 0.14,
-  maxHoldSlots: 260,
+  rewardMinRqSol: 15,
+  rewardMaxRqSol: 51.9,
+  rewardMinAgeSlots: 300,
+  rewardFlowWindowSlots: 30,
+  rewardMinNetSol: 0.3,
+  rewardMinRecentBuyers: 2,
+  rewardStakeLamports: 150_000_000n,
+  rewardSlipBps: 300,
+  rewardTpBps: 3500,
+  rewardSlBps: 1200,
+  rewardMaxHoldSlots: 600,
 
-  targetQualifiedMints: 24,
-  paceHorizonSeconds: 16_200,
+  guardrailTargetCoins: 24,
+  guardrailWindowSecs: 21_600,
+  guardrailWarmupSecs: 600,
+  guardrailBuyLamports: 10_600_000n,
+  guardrailMinRqSol: 16,
+  guardrailMaxRqSol: 50,
+  guardrailMinAgeSlots: 120,
+  guardrailSlipBps: 150,
+  guardrailMaxHoldSlots: 10,
+  guardrailTpBps: 600,
+  guardrailSlBps: 500,
+
   qualifyingBuyFloorLamports: 10_000_000n,
-  paceStakeLamports: 10_800_000n,
-  paceMinRealQuoteLamports: 6_000_000_000n,
-  paceMinAgeSlots: 120,
-  paceMinHolders: 20,
-  paceHoldSlots: 4,
-  maxPacePositions: 1,
+  capSafetyPct: 96n,
+  maxExposureLamports: 2_200_000_000n,
+  drawdownThrottleBps: 500,
+  hourlyGainSoftCapLamports: 55_000_000n,
+  hourlyGainTaperPct: 35n,
 };
 
-interface PriceSample {
+interface TapeTick {
   slot: number;
+  isBuy: boolean;
+  sol: number;
+  user: string;
   price: number;
 }
 
-interface RecentBuy {
-  slot: number;
-  buyer: Address;
-}
-
-interface MintBook {
+interface MintState {
   createdSlot: number | null;
-  athPrice: number;
-  lastPrice: number;
-  lastRealQuote: bigint;
-  lastTradeSlot: number;
-  lastWasBuy: boolean;
-  holders: Map<Address, bigint>;
-  tape: PriceSample[];
-  recentBuys: RecentBuy[];
-  entries: number;
-  cooldownUntilSlot: number;
-  complete: boolean;
+  creator: string | null;
+  isHolderReward: boolean;
+  peakPrice: number;
+  recent: TapeTick[];
+  attemptedAlpha: boolean;
+  attemptedPacer: boolean;
 }
 
-interface ActiveTrade {
-  tier: 'alpha' | 'pace';
+interface ActivePositionMeta {
+  tier: PositionTier;
   openedSlot: number;
-  decidedSlot: number;
-  boughtLamports: bigint;
-  txPaidLamports: bigint;
-  peakNetValue: bigint;
-  peakGainRatio: number;
+  tpBps: number;
+  slBps: number;
+  maxHoldSlots: number;
   exiting: boolean;
-  filled: boolean;
+  filledBuyLamports: bigint;
 }
 
-const DEFAULT_CURVE_FEE_BPS = 125n;
-
-function estimateLiquidationProceeds(mark: CurveMark | undefined, tokens: bigint): bigint {
-  if (mark === undefined || tokens <= 0n) return 0n;
-  const vq = BigInt(mark.virtual_quote_reserves);
-  const vt = BigInt(mark.virtual_token_reserves);
-  const rq = BigInt(mark.real_quote_reserves);
-  if (vt + tokens <= 0n) return 0n;
-  let gross = (tokens * vq) / (vt + tokens);
-  if (gross > rq) gross = rq;
-  const fee = (gross * DEFAULT_CURVE_FEE_BPS + BPS_DENOM - 1n) / BPS_DENOM;
-  return gross > fee ? gross - fee : 0n;
+interface FlowSnapshot {
+  netSol: number;
+  buyers: number;
+  priceSwing: number;
 }
 
-function priceAtOrBefore(tape: readonly PriceSample[], targetSlot: number): number | null {
-  let lo = 0;
-  let hi = tape.length - 1;
-  let found = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (tape[mid]!.slot <= targetSlot) {
-      found = mid;
-      lo = mid + 1;
+function marginalPrice(vq: bigint, vt: bigint): number {
+  if (vt <= 0n) return 0;
+  return Number(vq) / Number(vt);
+}
+
+function analyzeFlow(ticks: readonly TapeTick[], nowSlot: number, windowSlots: number): FlowSnapshot {
+  let buySol = 0;
+  let sellSol = 0;
+  let loP = Infinity;
+  let hiP = 0;
+  const buyerSet = new Set<string>();
+  const cutoff = nowSlot - windowSlots;
+
+  for (let i = ticks.length - 1; i >= 0; i--) {
+    const t = ticks[i]!;
+    if (t.slot < cutoff) break;
+    if (t.price > 0) {
+      if (t.price < loP) loP = t.price;
+      if (t.price > hiP) hiP = t.price;
+    }
+    if (t.isBuy) {
+      buySol += t.sol;
+      buyerSet.add(t.user);
     } else {
-      hi = mid - 1;
+      sellSol += t.sol;
     }
-  }
-  return found >= 0 ? tape[found]!.price : null;
-}
-
-function countDistinctRecentBuyers(buys: readonly RecentBuy[], minSlot: number): number {
-  const uniq = new Set<Address>();
-  for (let i = buys.length - 1; i >= 0; i--) {
-    const item = buys[i]!;
-    if (item.slot < minSlot) break;
-    uniq.add(item.buyer);
-  }
-  return uniq.size;
-}
-
-export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): ReplayStrategy {
-  const books = new Map<Address, MintBook>();
-  const active = new Map<Address, ActiveTrade>();
-  const qualifiedMints = new Set<Address>();
-  const paceTriedMints = new Set<Address>();
-  const realizedByHour = new Map<number, bigint>();
-  let firstBlockTime: number | null = null;
-  let latestBlockTime: number | null = null;
-  const tapeKeepSlots = cfg.lookbackSlots + 40;
-  const recentKeepSlots = cfg.recentBuyerWindowSlots + 10;
-
-  function currentHourBucket(): number {
-    if (firstBlockTime === null || latestBlockTime === null) return 0;
-    return Math.max(0, Math.floor((latestBlockTime - firstBlockTime) / 3600));
-  }
-
-  function recordRealizedPnl(deltaLamports: bigint): void {
-    const hr = currentHourBucket();
-    realizedByHour.set(hr, (realizedByHour.get(hr) ?? 0n) + deltaLamports);
-  }
-
-  function getBook(mint: Address): MintBook {
-    let book = books.get(mint);
-    if (book === undefined) {
-      book = {
-        createdSlot: null,
-        athPrice: 0,
-        lastPrice: 0,
-        lastRealQuote: 0n,
-        lastTradeSlot: -1,
-        lastWasBuy: false,
-        holders: new Map<Address, bigint>(),
-        tape: [],
-        recentBuys: [],
-        entries: 0,
-        cooldownUntilSlot: -1,
-        complete: false,
-      };
-      books.set(mint, book);
-    }
-    return book;
-  }
-
-  function safeBuyCap(state: ReplayState, mint: Address): bigint {
-    return (state.maxBuyLamports(mint) * 96n) / 100n;
-  }
-
-  function pruneBook(book: MintBook, nowSlot: number): void {
-    const tapeCutoff = nowSlot - tapeKeepSlots;
-    let dropTape = 0;
-    while (dropTape + 1 < book.tape.length && book.tape[dropTape + 1]!.slot <= tapeCutoff) {
-      dropTape++;
-    }
-    if (dropTape > 0) book.tape.splice(0, dropTape);
-
-    const buyCutoff = nowSlot - recentKeepSlots;
-    let dropBuys = 0;
-    while (dropBuys < book.recentBuys.length && book.recentBuys[dropBuys]!.slot < buyCutoff) {
-      dropBuys++;
-    }
-    if (dropBuys > 0) book.recentBuys.splice(0, dropBuys);
   }
 
   return {
-    onBatch(state: ReplayState, batch: BatchMessage): OrderIntent[] {
-      const nowSlot = batch.slot;
-      const touched = new Set<Address>();
+    netSol: buySol - sellSol,
+    buyers: buyerSet.size,
+    priceSwing: loP < Infinity && loP > 0 ? (hiP - loP) / loP : 0,
+  };
+}
 
-      // Advance block time first so realized PnL attributes to the exact current hour.
-      for (const ev of batch.events) {
-        if (ev.block_time !== null) {
-          if (firstBlockTime === null) firstBlockTime = ev.block_time;
-          if (latestBlockTime === null || ev.block_time > latestBlockTime) {
-            latestBlockTime = ev.block_time;
+export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): ReplayHandlers {
+  const mints = new Map<string, MintState>();
+  const active = new Map<string, ActivePositionMeta>();
+  const pendingTier = new Map<string, PositionTier>();
+  const qualifiedCompletedMints = new Set<string>();
+
+  let firstBlockTime: number | null = null;
+  let latestBlockTime: number | null = null;
+  let peakEquityLamports = 0n;
+  let currentHourBucket = -1;
+  let hourStartEquityLamports = 0n;
+
+  const ensureMint = (mint: string): MintState => {
+    let st = mints.get(mint);
+    if (st === undefined) {
+      st = {
+        createdSlot: null,
+        creator: null,
+        isHolderReward: false,
+        peakPrice: 0,
+        recent: [],
+        attemptedAlpha: false,
+        attemptedPacer: false,
+      };
+      mints.set(mint, st);
+    }
+    return st;
+  };
+
+  const safeBuyCap = (ctx: ReplayContext, mint: string): bigint => {
+    return (ctx.maxBuyLamports(mint) * cfg.capSafetyPct) / 100n;
+  };
+
+  const totalExposureLamports = (ctx: ReplayContext): bigint => {
+    let total = 0n;
+    for (const h of ctx.holdings.values()) total += h.costLamports;
+    for (const p of ctx.pending.values()) {
+      if (p.order.side === 'buy') total += BigInt(p.order.quote_lamports);
+    }
+    return total;
+  };
+
+  const activeQualifyingCount = (ctx: ReplayContext): number => {
+    let count = 0;
+    for (const [mint, meta] of active) {
+      if (qualifiedCompletedMints.has(mint)) continue;
+      if (meta.filledBuyLamports >= cfg.qualifyingBuyFloorLamports && ctx.holdings.has(mint)) {
+        count += 1;
+      }
+    }
+    for (const p of ctx.pending.values()) {
+      if (p.order.side === 'buy' && !qualifiedCompletedMints.has(p.order.mint) && !active.has(p.order.mint)) {
+        if (BigInt(p.order.quote_lamports) >= cfg.qualifyingBuyFloorLamports) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  };
+
+  const requiredPaceCoins = (): number => {
+    if (firstBlockTime === null || latestBlockTime === null) return 0;
+    const elapsed = Math.max(0, latestBlockTime - firstBlockTime);
+    if (elapsed < cfg.guardrailWarmupSecs) return 0;
+    const frac = Math.min(1, elapsed / cfg.guardrailWindowSecs);
+    return Math.ceil(frac * cfg.guardrailTargetCoins);
+  };
+
+  const makeMeta = (tier: PositionTier, openedSlot: number, filledBuyLamports: bigint): ActivePositionMeta => {
+    if (tier === 'magnet') {
+      return {
+        tier,
+        openedSlot,
+        tpBps: cfg.magnetTpBps,
+        slBps: cfg.magnetSlBps,
+        maxHoldSlots: cfg.magnetMaxHoldSlots,
+        exiting: false,
+        filledBuyLamports,
+      };
+    }
+    if (tier === 'pullback') {
+      return {
+        tier,
+        openedSlot,
+        tpBps: cfg.pullbackTpBps,
+        slBps: cfg.pullbackSlBps,
+        maxHoldSlots: cfg.pullbackMaxHoldSlots,
+        exiting: false,
+        filledBuyLamports,
+      };
+    }
+    if (tier === 'reward') {
+      return {
+        tier,
+        openedSlot,
+        tpBps: cfg.rewardTpBps,
+        slBps: cfg.rewardSlBps,
+        maxHoldSlots: cfg.rewardMaxHoldSlots,
+        exiting: false,
+        filledBuyLamports,
+      };
+    }
+    return {
+      tier,
+      openedSlot,
+      tpBps: cfg.guardrailTpBps,
+      slBps: cfg.guardrailSlBps,
+      maxHoldSlots: cfg.guardrailMaxHoldSlots,
+      exiting: false,
+      filledBuyLamports,
+    };
+  };
+
+  return {
+    onHello(ctx: ReplayContext): void {
+      peakEquityLamports = ctx.cashLamports;
+      hourStartEquityLamports = ctx.cashLamports;
+    },
+
+    onBatch(ctx: ReplayContext, batch: BatchMsg): DraftOrder[] {
+      const now = batch.slot;
+
+      // 1. Reconcile fills and maintain round-trip guardrail counters.
+      for (const f of batch.fills) {
+        if (f.side === 'buy') {
+          const tier = pendingTier.get(f.client_id) ?? 'pacer';
+          pendingTier.delete(f.client_id);
+          if (f.status === 'filled') {
+            const paid = BigInt(f.quote_lamports);
+            const existing = active.get(f.mint);
+            if (existing !== undefined) {
+              existing.filledBuyLamports += paid;
+            } else {
+              active.set(f.mint, makeMeta(tier, f.slot, paid));
+            }
+          } else if (f.status === 'rejected' && f.reason === 'max_slippage') {
+            const st = mints.get(f.mint);
+            if (st !== undefined && tier !== 'pacer') {
+              st.attemptedAlpha = false;
+            }
+          }
+        } else {
+          const meta = active.get(f.mint);
+          if (meta !== undefined) {
+            meta.exiting = false;
+            if (!ctx.holdings.has(f.mint)) {
+              if (meta.filledBuyLamports >= cfg.qualifyingBuyFloorLamports) {
+                qualifiedCompletedMints.add(f.mint);
+              }
+              active.delete(f.mint);
+            }
           }
         }
       }
 
-      // 1. Reconcile fills, qualification accounting, and per-hour realized PnL.
-      for (const fill of batch.fills) {
-        const tr = active.get(fill.mint);
-        const txPaid = fill.status === 'rejected' ? 0n : BigInt(fill.tx_fee_lamports);
-        if (fill.client_id.startsWith('_')) {
-          if (tr !== undefined) {
-            if (tr.boughtLamports >= cfg.qualifyingBuyFloorLamports) {
-              qualifiedMints.add(fill.mint);
-            }
-            const proceeds = BigInt(fill.quote_lamports);
-            recordRealizedPnl(proceeds - tr.boughtLamports - tr.txPaidLamports - txPaid);
-          }
-          active.delete(fill.mint);
-          const b = books.get(fill.mint);
-          if (b !== undefined) b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
-          continue;
-        }
-        if (tr !== undefined && txPaid > 0n) {
-          tr.txPaidLamports += txPaid;
-        }
-        if (fill.side === 'buy' && fill.status === 'filled') {
-          const spent = BigInt(fill.quote_lamports);
-          if (tr !== undefined) {
-            tr.boughtLamports += spent;
-            if (!tr.filled) {
-              tr.filled = true;
-              tr.openedSlot = fill.slot;
-            }
-          }
-        } else if (fill.side === 'sell' && fill.status === 'filled') {
-          if (tr !== undefined && !state.holdings.has(fill.mint)) {
-            if (tr.boughtLamports >= cfg.qualifyingBuyFloorLamports) {
-              qualifiedMints.add(fill.mint);
-            }
-            const proceeds = BigInt(fill.quote_lamports);
-            recordRealizedPnl(proceeds - tr.boughtLamports - tr.txPaidLamports);
-            active.delete(fill.mint);
-            const b = books.get(fill.mint);
-            if (b !== undefined) b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
-          }
-        } else if (fill.side === 'sell' && fill.status !== 'filled') {
-          if (tr !== undefined) tr.exiting = false;
-        }
-      }
-
-      // Clean up trades whose opening buys never filled and are no longer in flight.
-      for (const [mint, tr] of [...active.entries()]) {
-        if (!state.holdings.has(mint) && !state.hasPendingOrder(mint)) {
-          const b = books.get(mint);
-          if (b !== undefined) {
-            if (!tr.filled && tr.tier === 'alpha' && b.entries > 0) b.entries--;
-            else if (tr.filled) b.cooldownUntilSlot = nowSlot + cfg.reentryCooldownSlots;
+      for (const mint of [...active.keys()]) {
+        if (!ctx.holdings.has(mint)) {
+          const meta = active.get(mint)!;
+          if (meta.filledBuyLamports >= cfg.qualifyingBuyFloorLamports) {
+            qualifiedCompletedMints.add(mint);
           }
           active.delete(mint);
         }
       }
 
-      // 2. Fold chain events into deterministic per-mint books.
+      // 2. Track mark-to-market peak equity and hourly gain for Sharpe variance smoothing.
+      const eq = ctx.estimatedEquityLamports();
+      if (eq > peakEquityLamports) peakEquityLamports = eq;
+      const ddBps =
+        peakEquityLamports > 0n ? Number(((peakEquityLamports - eq) * 10_000n) / peakEquityLamports) : 0;
+      const hourBucket =
+        firstBlockTime !== null && latestBlockTime !== null
+          ? Math.floor(Math.max(0, latestBlockTime - firstBlockTime) / 3600)
+          : 0;
+      if (hourBucket > currentHourBucket) {
+        currentHourBucket = hourBucket;
+        hourStartEquityLamports = eq;
+      }
+      const hourGainLamports = eq - hourStartEquityLamports;
+      let sizePct = 100n;
+      if (ddBps >= cfg.drawdownThrottleBps) {
+        sizePct = 50n;
+      } else if (hourGainLamports >= cfg.hourlyGainSoftCapLamports) {
+        sizePct = cfg.hourlyGainTaperPct;
+      }
+
+      // 3. Ingest batch events in canonical chain order.
+      const tradedThisSlot: string[] = [];
+      const tradedSet = new Set<string>();
       for (const ev of batch.events) {
-        const book = getBook(ev.mint);
+        if (ev.block_time !== null) {
+          if (firstBlockTime === null || ev.block_time < firstBlockTime) firstBlockTime = ev.block_time;
+          if (latestBlockTime === null || ev.block_time > latestBlockTime) latestBlockTime = ev.block_time;
+        }
         if (ev.event === 'CreateEvent') {
-          book.createdSlot = ev.slot;
-          const vq = Number(ev.virtual_quote_reserves);
-          const vt = Number(ev.virtual_token_reserves);
-          const p0 = vt > 0 ? vq / vt : 0;
-          book.athPrice = p0;
-          book.lastPrice = p0;
-          book.lastRealQuote = 0n;
-          book.tape.push({ slot: ev.slot, price: p0 });
+          const st = ensureMint(ev.mint);
+          st.createdSlot = ev.slot;
+          st.creator = ev.creator;
+          st.isHolderReward = Boolean(ev.is_holder_reward);
+          const p0 = marginalPrice(BigInt(ev.virtual_quote_reserves), BigInt(ev.virtual_token_reserves));
+          if (p0 > st.peakPrice) st.peakPrice = p0;
         } else if (ev.event === 'TradeEvent') {
-          const vq = Number(ev.virtual_quote_reserves);
-          const vt = Number(ev.virtual_token_reserves);
-          const price = vt > 0 ? vq / vt : book.lastPrice;
-          if (price > book.athPrice) book.athPrice = price;
-          book.lastPrice = price;
-          book.lastRealQuote = BigInt(ev.real_quote_reserves);
-          book.lastTradeSlot = ev.slot;
-          book.lastWasBuy = ev.is_buy;
-          const tok = BigInt(ev.token_amount);
-          const prevBal = book.holders.get(ev.user) ?? 0n;
-          if (ev.is_buy) {
-            book.holders.set(ev.user, prevBal + tok);
-            book.recentBuys.push({ slot: ev.slot, buyer: ev.user });
-          } else {
-            const nextBal = prevBal > tok ? prevBal - tok : 0n;
-            if (nextBal <= 1n) book.holders.delete(ev.user);
-            else book.holders.set(ev.user, nextBal);
+          const st = ensureMint(ev.mint);
+          const price = marginalPrice(BigInt(ev.virtual_quote_reserves), BigInt(ev.virtual_token_reserves));
+          if (price > st.peakPrice) st.peakPrice = price;
+          st.recent.push({
+            slot: ev.slot,
+            isBuy: ev.is_buy,
+            sol: Number(ev.sol_amount) / Number(LAMPORTS_PER_SOL),
+            user: ev.user,
+            price,
+          });
+          if (st.recent.length > 160) {
+            st.recent.splice(0, st.recent.length - 120);
           }
-          const tail = book.tape[book.tape.length - 1];
-          if (tail !== undefined && tail.slot === ev.slot) {
-            tail.price = price;
-          } else {
-            book.tape.push({ slot: ev.slot, price });
+          if (!tradedSet.has(ev.mint)) {
+            tradedSet.add(ev.mint);
+            tradedThisSlot.push(ev.mint);
           }
-          touched.add(ev.mint);
-        } else if (ev.event === 'CompleteEvent') {
-          book.complete = true;
         }
       }
 
-      for (const mint of touched) {
-        pruneBook(books.get(mint)!, nowSlot);
-      }
+      const orders: DraftOrder[] = [];
+      const orderCap = ctx.hello.caps.max_orders_per_batch;
+      const txFee = ctx.txFeeLamports();
+      let freeCash = ctx.freeCashLamports();
+      let exposure = totalExposureLamports(ctx);
+      let openSlots = ctx.hello.caps.max_open_positions - ctx.committedOpenCount();
 
-      const marks = new Map<Address, CurveMark>();
-      for (const mk of batch.marks) marks.set(mk.mint, mk);
-
-      const orders: OrderIntent[] = [];
-      const orderCap = state.hello.caps.max_orders_per_batch;
-      const txFee = state.txFeeLamports();
-
-      // 3. Evaluate exits on all open holdings (deterministic sorted mint order).
-      const heldMints = [...state.holdings.keys()].sort();
+      // 4. Exit management in sorted mint order.
+      const heldMints = [...ctx.holdings.keys()].sort();
       for (const mint of heldMints) {
         if (orders.length >= orderCap) break;
-        const holding = state.holdings.get(mint)!;
-        const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete) continue;
-        if (state.hasPendingOrder(mint, 'sell')) continue;
+        const holding = ctx.holdings.get(mint)!;
+        const curve = ctx.curves.get(mint);
+        if (curve === undefined || curve.completed) continue;
+        if (ctx.hasPendingOrder(mint)) continue;
 
-        let tr = active.get(mint);
-        if (tr === undefined) {
-          tr = {
-            tier: 'alpha',
-            openedSlot: nowSlot,
-            decidedSlot: nowSlot,
-            boughtLamports: holding.costLamports,
-            txPaidLamports: txFee,
-            peakNetValue: 0n,
-            peakGainRatio: 0,
-            exiting: false,
-            filled: true,
-          };
-          active.set(mint, tr);
+        let meta = active.get(mint);
+        if (meta === undefined) {
+          meta = makeMeta('pacer', now, holding.costLamports);
+          active.set(mint, meta);
         }
+        if (meta.exiting) continue;
 
-        const proceeds = estimateLiquidationProceeds(marks.get(mint), holding.tokenAmount);
-        const netValue = proceeds > txFee ? proceeds - txFee : 0n;
-        const costBasis = holding.costLamports + tr.txPaidLamports;
-        const heldSlots = nowSlot - tr.openedSlot;
+        const estValue = ctx.estimateSellProceeds(mint, holding.tokens);
+        const netValue = estValue > txFee ? estValue - txFee : 0n;
+        const cost = holding.costLamports > 0n ? holding.costLamports : 1n;
+        const pnlBps = Number(((netValue - cost) * 10_000n) / cost);
+        const heldSlots = now - meta.openedSlot;
 
-        if (netValue > tr.peakNetValue) tr.peakNetValue = netValue;
-
-        let shouldExit = false;
-        if (tr.tier === 'pace') {
-          if (heldSlots >= cfg.paceHoldSlots) shouldExit = true;
-        } else {
-          if (costBasis > 0n) {
-            const gain = Number(netValue - costBasis) / Number(costBasis);
-            if (gain > tr.peakGainRatio) tr.peakGainRatio = gain;
-            if (gain >= cfg.takeProfitRatio) shouldExit = true;
-            if (gain <= -cfg.stopLossRatio) shouldExit = true;
-            if (
-              cfg.trailArmRatio > 0 &&
-              tr.peakGainRatio >= cfg.trailArmRatio &&
-              tr.peakNetValue > 0n
-            ) {
-              const pullbackFromPeak = 1 - Number(netValue) / Number(tr.peakNetValue);
-              if (pullbackFromPeak >= cfg.trailDropRatio) shouldExit = true;
-            }
-          }
-          if (heldSlots >= cfg.maxHoldSlots) shouldExit = true;
-        }
-
-        if (shouldExit) {
+        if (pnlBps >= meta.tpBps || pnlBps <= -meta.slBps || heldSlots >= meta.maxHoldSlots) {
+          if (freeCash < txFee) continue;
           orders.push({
             side: 'sell',
             mint,
-            token_amount: holding.tokenAmount,
+            token_amount: holding.tokens,
             max_slippage_bps: 10_000,
           });
-          tr.exiting = true;
+          meta.exiting = true;
+          freeCash -= txFee;
         }
       }
 
-      // 4. Evaluate Tier-1 Mature Shakeout-Revival entries on coins traded this slot.
-      let freeCash = state.freeCashLamports() - txFee * BigInt(orders.length);
-      let openCount = state.committedPositions();
-      let alphaOpen = 0;
-      let paceOpen = 0;
-      let totalExposure = 0n;
-      for (const [mint, tr] of active) {
-        if (tr.tier === 'alpha') alphaOpen++;
-        else paceOpen++;
-        const pos = state.holdings.get(mint);
-        totalExposure += pos !== undefined ? pos.costLamports : tr.boughtLamports;
-      }
+      const submitBuy = (mint: string, tier: PositionTier, rawTarget: bigint, slipBps: number): boolean => {
+        if (orders.length >= orderCap || openSlots <= 0) return false;
+        const target = tier === 'pacer' ? rawTarget : (rawTarget * sizePct) / 100n;
+        const cap = safeBuyCap(ctx, mint);
+        const amount = target < cap ? target : cap;
+        if (amount < cfg.qualifyingBuyFloorLamports) return false;
+        if (freeCash < amount + txFee) return false;
+        if (exposure + amount > cfg.maxExposureLamports) return false;
 
-      const hourRealized = realizedByHour.get(currentHourBucket()) ?? 0n;
-      const candidates = [...touched].sort();
-      for (const mint of candidates) {
-        if (orders.length >= orderCap) break;
-        if (openCount >= state.hello.caps.max_open_positions) break;
-        if (alphaOpen >= cfg.maxTier1Positions) break;
-        if (state.holdings.has(mint) || active.has(mint) || state.hasPendingOrder(mint)) continue;
-
-        const curve = state.curves.get(mint);
-        const book = books.get(mint);
-        if (curve === undefined || curve.complete || book === undefined || book.complete) continue;
-        if (book.createdSlot === null) continue;
-        if (!book.lastWasBuy) continue;
-        if (book.entries >= cfg.maxEntriesPerMint) continue;
-        if (nowSlot < book.cooldownUntilSlot) continue;
-
-        const age = nowSlot - book.createdSlot;
-        if (age < cfg.minAgeSlots) continue;
-        const holderCount = book.holders.size;
-        if (holderCount < cfg.minHolders) continue;
-        if (book.lastRealQuote < cfg.minRealQuoteLamports || book.lastRealQuote > cfg.maxRealQuoteLamports) {
-          continue;
-        }
-        if (book.athPrice <= 0) continue;
-        const ddFromAth = 1 - book.lastPrice / book.athPrice;
-        if (ddFromAth < cfg.minDrawdownFromAth || ddFromAth > cfg.maxDrawdownFromAth) continue;
-
-        const pastPrice = priceAtOrBefore(book.tape, nowSlot - cfg.lookbackSlots);
-        if (pastPrice === null || pastPrice <= 0) continue;
-        const lookbackRet = book.lastPrice / pastPrice - 1;
-        if (lookbackRet < cfg.minLookbackReturn) continue;
-
-        const recentBuyers = countDistinctRecentBuyers(
-          book.recentBuys,
-          nowSlot - cfg.recentBuyerWindowSlots,
-        );
-        if (recentBuyers < cfg.minRecentBuyers) continue;
-
-        let targetStake = cfg.baseStakeLamports;
-        if (holderCount < cfg.highConvictionHolders) {
-          targetStake = (targetStake * BigInt(cfg.midConvictionScaleBps)) / BPS_DENOM;
-        }
-        if (hourRealized >= cfg.hourSmoothThresholdLamports) {
-          targetStake = (targetStake * BigInt(cfg.hourSmoothScaleBps)) / BPS_DENOM;
-        }
-
-        const capLamports = safeBuyCap(state, mint);
-        const expRoom = cfg.maxTotalExposureLamports > totalExposure
-          ? cfg.maxTotalExposureLamports - totalExposure
-          : 0n;
-        let amount = targetStake;
-        if (amount > capLamports) amount = capLamports;
-        if (amount > expRoom) amount = expRoom;
-        if (amount > freeCash - txFee * 2n) amount = freeCash - txFee * 2n;
-        if (amount < cfg.minOrderLamports) continue;
-
+        const clientId = `t${tier[0]}${now}_${orders.length}`;
+        pendingTier.set(clientId, tier);
         orders.push({
           side: 'buy',
           mint,
           quote_lamports: amount,
-          max_slippage_bps: cfg.buySlippageBps,
+          max_slippage_bps: slipBps,
+          client_id: clientId,
         });
-        active.set(mint, {
-          tier: 'alpha',
-          openedSlot: nowSlot + state.hello.latency_slots,
-          decidedSlot: nowSlot,
-          boughtLamports: 0n,
-          txPaidLamports: 0n,
-          peakNetValue: 0n,
-          peakGainRatio: 0,
-          exiting: false,
-          filled: false,
-        });
-        book.entries += 1;
         freeCash -= amount + txFee;
-        totalExposure += amount;
-        openCount += 1;
-        alphaOpen += 1;
+        exposure += amount;
+        openSlots -= 1;
+        return true;
+      };
+
+      // 5. Evaluate the three alpha sleeves in priority order.
+      for (const mint of tradedThisSlot) {
+        if (orders.length >= orderCap || openSlots <= 0) break;
+        if (ctx.holdings.has(mint) || ctx.hasPendingOrder(mint)) continue;
+        const curve = ctx.curves.get(mint);
+        if (curve === undefined || curve.completed) continue;
+        const st = mints.get(mint);
+        if (st === undefined || st.createdSlot === null || st.attemptedAlpha) continue;
+
+        const age = now - st.createdSlot;
+        const rqSol = Number(curve.realQuote) / Number(LAMPORTS_PER_SOL);
+        const lastTick = st.recent.length > 0 ? st.recent[st.recent.length - 1]! : null;
+        if (lastTick === null || !lastTick.isBuy) continue;
+
+        // Sleeve 1: Graduation Magnet (52-64 SOL)
+        if (rqSol >= cfg.magnetMinRqSol && rqSol <= cfg.magnetMaxRqSol && age >= cfg.magnetMinAgeSlots) {
+          const flow = analyzeFlow(st.recent, now, cfg.magnetFlowWindowSlots);
+          if (flow.netSol > 0 && flow.buyers >= cfg.magnetMinRecentBuyers) {
+            if (submitBuy(mint, 'magnet', cfg.magnetStakeLamports, cfg.magnetSlipBps)) {
+              st.attemptedAlpha = true;
+              continue;
+            }
+          }
+        }
+
+        // Sleeve 2: Mature Liquid Pullback (30-51.9 SOL, age >= 600, 3-16% dip from ATH)
+        if (
+          rqSol >= cfg.pullbackMinRqSol &&
+          rqSol <= cfg.pullbackMaxRqSol &&
+          age >= cfg.pullbackMinAgeSlots &&
+          st.peakPrice > 0
+        ) {
+          const priceNow = marginalPrice(curve.virtualQuote, curve.virtualToken);
+          const dd = 1 - priceNow / st.peakPrice;
+          if (dd >= cfg.pullbackMinDd && dd <= cfg.pullbackMaxDd) {
+            const flow = analyzeFlow(st.recent, now, cfg.pullbackFlowWindowSlots);
+            if (flow.netSol >= cfg.pullbackMinNetSol && flow.buyers >= cfg.pullbackMinRecentBuyers) {
+              if (submitBuy(mint, 'pullback', cfg.pullbackStakeLamports, cfg.pullbackSlipBps)) {
+                st.attemptedAlpha = true;
+                continue;
+              }
+            }
+          }
+        }
+
+        // Sleeve 3: Mature Holder-Reward Momentum (15-51.9 SOL, age >= 300)
+        if (
+          st.isHolderReward &&
+          rqSol >= cfg.rewardMinRqSol &&
+          rqSol <= cfg.rewardMaxRqSol &&
+          age >= cfg.rewardMinAgeSlots
+        ) {
+          const flow = analyzeFlow(st.recent, now, cfg.rewardFlowWindowSlots);
+          if (flow.netSol >= cfg.rewardMinNetSol && flow.buyers >= cfg.rewardMinRecentBuyers) {
+            if (submitBuy(mint, 'reward', cfg.rewardStakeLamports, cfg.rewardSlipBps)) {
+              st.attemptedAlpha = true;
+              continue;
+            }
+          }
+        }
       }
 
-      // 5. Tier-2 guardrail pacing: guarantee >= targetQualifiedMints inside 6h windows.
-      if (
-        firstBlockTime !== null &&
-        latestBlockTime !== null &&
-        paceOpen < cfg.maxPacePositions &&
-        openCount < state.hello.caps.max_open_positions &&
-        orders.length < orderCap
-      ) {
-        const elapsed = Math.max(0, latestBlockTime - firstBlockTime);
-        const progress = Math.min(1, elapsed / cfg.paceHorizonSeconds);
-        const desiredMints = Math.min(cfg.targetQualifiedMints, Math.ceil(progress * cfg.targetQualifiedMints));
-        const inProgressCount = qualifiedMints.size + active.size;
-        if (inProgressCount < desiredMints && qualifiedMints.size < cfg.targetQualifiedMints) {
-          for (const mint of candidates) {
-            if (orders.length >= orderCap || paceOpen >= cfg.maxPacePositions) break;
-            if (openCount >= state.hello.caps.max_open_positions) break;
-            if (qualifiedMints.has(mint) || paceTriedMints.has(mint)) continue;
-            if (state.holdings.has(mint) || active.has(mint) || state.hasPendingOrder(mint)) continue;
-            const curve = state.curves.get(mint);
-            const book = books.get(mint);
-            if (curve === undefined || curve.complete || book === undefined || book.complete) continue;
-            if (book.createdSlot === null || !book.lastWasBuy) continue;
-            if (nowSlot - book.createdSlot < cfg.paceMinAgeSlots) continue;
-            if (book.holders.size < cfg.paceMinHolders) continue;
-            if (book.lastRealQuote < cfg.paceMinRealQuoteLamports) continue;
+      // 6. Sleeve 4: Adaptive Guardrail Pacer (ensures >= 20 qualifying coins per 6-hour window).
+      const due = requiredPaceCoins();
+      const currentQualifying = qualifiedCompletedMints.size + activeQualifyingCount(ctx);
+      const elapsedSecs =
+        firstBlockTime !== null && latestBlockTime !== null ? Math.max(0, latestBlockTime - firstBlockTime) : 0;
+      const urgent = elapsedSecs >= 14_400 && currentQualifying < 22;
+      const reserveSlots = urgent ? 1 : 2;
+      const pacerMinRq = urgent ? 4 : cfg.guardrailMinRqSol;
+      const pacerMinAge = urgent ? 40 : cfg.guardrailMinAgeSlots;
 
-            const capLamports = safeBuyCap(state, mint);
-            const amount = cfg.paceStakeLamports;
-            if (capLamports < amount) continue;
-            if (freeCash < amount + txFee * 3n) break;
+      if (currentQualifying < due && openSlots >= reserveSlots) {
+        for (const mint of tradedThisSlot) {
+          if (orders.length >= orderCap || openSlots < reserveSlots) break;
+          if (qualifiedCompletedMints.has(mint)) continue;
+          if (ctx.holdings.has(mint) || ctx.hasPendingOrder(mint)) continue;
+          const curve = ctx.curves.get(mint);
+          if (curve === undefined || curve.completed) continue;
+          const st = mints.get(mint);
+          if (st === undefined || st.createdSlot === null || st.attemptedPacer || st.attemptedAlpha) continue;
 
-            orders.push({
-              side: 'buy',
-              mint,
-              quote_lamports: amount,
-              max_slippage_bps: 500,
-            });
-            active.set(mint, {
-              tier: 'pace',
-              openedSlot: nowSlot + state.hello.latency_slots,
-              decidedSlot: nowSlot,
-              boughtLamports: 0n,
-              txPaidLamports: 0n,
-              peakNetValue: 0n,
-              peakGainRatio: 0,
-              exiting: false,
-              filled: false,
-            });
-            paceTriedMints.add(mint);
-            freeCash -= amount + txFee;
-            openCount += 1;
-            paceOpen += 1;
+          const age = now - st.createdSlot;
+          const rqSol = Number(curve.realQuote) / Number(LAMPORTS_PER_SOL);
+          if (rqSol < pacerMinRq || rqSol > cfg.guardrailMaxRqSol || age < pacerMinAge) continue;
+
+          const lastTick = st.recent.length > 0 ? st.recent[st.recent.length - 1]! : null;
+          if (lastTick === null || !lastTick.isBuy) continue;
+
+          if (!urgent) {
+            const calm = analyzeFlow(st.recent, now, 12);
+            if (calm.priceSwing > 0.04) continue;
+          }
+
+          if (submitBuy(mint, 'pacer', cfg.guardrailBuyLamports, cfg.guardrailSlipBps)) {
+            st.attemptedPacer = true;
+            break;
           }
         }
       }
@@ -580,12 +601,4 @@ export function createSharpeStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Repl
       return orders;
     },
   };
-}
-
-export function formatSol(lamports: bigint): string {
-  const neg = lamports < 0n;
-  const abs = neg ? -lamports : lamports;
-  const whole = abs / LAMPORTS_PER_SOL;
-  const frac = (abs % LAMPORTS_PER_SOL).toString().padStart(9, '0');
-  return `${neg ? '-' : ''}${whole}.${frac}`;
 }

@@ -1,23 +1,22 @@
 # Pump.fun Sharpe Sprint Bot
 
-Deterministic, offline, zero-dependency TypeScript paper-trading bot for the `agent-fun/replay/v2` harness on Node 22.
+Deterministic, zero-dependency Node 22 TypeScript paper-trading bot for the `agent-fun/replay/v2` pump.fun bonding-curve replay competition, built for high hourly Sharpe ratio with low drawdown and guaranteed 20-coin round-trip guardrail compliance.
 
-## Architecture
+## Components
 
-- [`main.ts`](main.ts): Node 22 entrypoint reading `agent-fun/replay/v2` JSON lines from `stdin` and emitting deterministic order replies to `stdout`.
-- [`protocol.ts`](protocol.ts): Minimal wire protocol runtime and `ReplayState` tracker (bonding-curve reserves, holdings, pending orders, fee accounting, and batch caps).
-- [`strategy.ts`](strategy.ts): Two-tier hourly-Sharpe strategy:
-  1. **Mature Shakeout-Revival Alpha**: Identifies mature, widely held bonding curves (`>= 80` active holders, age `>= 200` slots) with live multi-buyer demand (`>= 12` distinct recent buyers) experiencing second-wave revivals after an initial drawdown from all-time high. Uses conviction-tiered sizing, realized hourly-PnL variance smoothing, and asymmetric exits (52% take-profit, 22%/14% trailing profit lock, 35% catastrophe stop, and 260-slot time stop).
-  2. **Guardrail Pacing**: Smoothly reaches 24 distinct qualifying round-trip mints (`>= 0.01 SOL` buy spend each) within 4.5 hours using small, liquid participation trades, ensuring compliance with the 20-coin guardrail in any 6-hour replay window and deactivating once satisfied.
+- `main.ts`: Root entrypoint speaking `agent-fun/replay/v2` NDJSON on `stdin`/`stdout`.
+- `protocol.ts`: Self-contained NDJSON transport, BigInt bonding-curve valuation, and portfolio state book.
+- `strategy.ts`: Risk-parity multi-sleeve Sharpe strategy with per-hour upside-variance tapering:
+  1. **Graduation Magnet**: Mature curves entering `52-64 SOL` real reserves with active net buyer inflow.
+  2. **Mature Liquid Pullback**: Established `>= 30 SOL` curves pulling back `3-16%` from ATH on renewed buyer flow.
+  3. **Holder-Reward Momentum**: Mature holder-reward curves (`>= 15 SOL`) showing steady multi-buyer demand.
+  4. **Adaptive Guardrail Pacer**: Minimum-qualifying (`>= 0.01 SOL`) calm liquidity probes activated only when distinct coin count lags pace toward 20+ mints per 6 hours.
+- `LICENSE`: MIT license (2026, jepehhh).
 
-## Local Verification
+## Usage
 
 ```bash
-node ../u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532-kit/cli/makefun.mjs grade-local \
-  --kit ../u-jackxyz72-pump-fun-sharpe-sprint-cleanest-03e4f532-kit \
-  --bot . --driver process
+node main.ts < events.ndjson
 ```
 
-## License
-
-MIT — see [`LICENSE`](LICENSE).
+Runs strictly offline with zero external packages, zero API keys, and byte-identical deterministic replies across repeated runs.

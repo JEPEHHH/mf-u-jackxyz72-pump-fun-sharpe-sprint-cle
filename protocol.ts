@@ -1,19 +1,21 @@
-// Minimal, deterministic wire runtime for agent-fun/replay/v2 on Node 22.
-// Zero external dependencies; erasable TypeScript only.
+// Self-contained agent-fun/replay/v2 wire handler, state book, and BigInt bonding-curve math.
+// Erasable TypeScript only, zero external dependencies, deterministic by construction.
 
 export const REPLAY_PROTOCOL = 'agent-fun/replay/v2';
 export const LAMPORTS_PER_SOL = 1_000_000_000n;
-export const BPS_DENOM = 10_000n;
-export const MAX_INCOMING_LINE_BYTES = 1_048_576;
-export const MAX_OUTGOING_LINE_BYTES = 65_536;
-export const U64_LIMIT = 18_446_744_073_709_551_615n;
+export const BPS_SCALE = 10_000n;
+export const MAX_INPUT_LINE_BYTES = 1_048_576;
+export const MAX_REPLY_LINE_BYTES = 65_536;
 
-export type Uint64Text = string;
-export type Int64Text = string;
-export type Address = string;
-export type OrderSide = 'buy' | 'sell';
+export interface UniverseConfig {
+  program: string;
+  quote: 'SOL';
+  mayhem: 'excluded';
+  exclude_cashback: true;
+  sample: { hash: 'sha256'; modulus: number; residue: number };
+}
 
-export interface ReplayCaps {
+export interface CapsConfig {
   max_open_positions: number;
   max_order_bps_of_real_reserve: number;
   max_orders_per_batch: number;
@@ -21,311 +23,369 @@ export interface ReplayCaps {
   leverage: false;
 }
 
-export interface ReplayFees {
+export interface FeesConfig {
   protocol_bps_fallback: number;
   creator_bps_fallback: number;
-  base_fee_lamports: Uint64Text;
-  priority_fee_lamports: Uint64Text;
+  base_fee_lamports: string;
+  priority_fee_lamports: string;
   failed_tx_bps: number;
 }
 
-export interface HelloMessage {
+export interface HelloMsg {
   type: 'hello';
-  protocol: typeof REPLAY_PROTOCOL;
-  seed: Uint64Text;
-  capital: { lamports: Uint64Text };
-  caps: ReplayCaps;
+  protocol: string;
+  seed: string;
+  universe: UniverseConfig;
+  capital: { lamports: string };
+  caps: CapsConfig;
   latency_slots: number;
-  fees: ReplayFees;
+  fees: FeesConfig;
 }
 
-export interface CreateEvent {
-  event: 'CreateEvent';
-  slot: number;
-  block_time: number | null;
-  mint: Address;
-  creator: Address;
-  user: Address;
-  virtual_token_reserves: Uint64Text;
-  virtual_quote_reserves: Uint64Text;
-  real_token_reserves: Uint64Text;
-  is_holder_reward?: boolean;
-}
-
-export interface TradeEvent {
+export interface TradeEventMsg {
   event: 'TradeEvent';
   slot: number;
+  signature: string;
   block_time: number | null;
-  mint: Address;
-  sol_amount: Uint64Text;
-  token_amount: Uint64Text;
+  chain_seq: number;
+  mint: string;
+  sol_amount: string;
+  token_amount: string;
   is_buy: boolean;
-  user: Address;
-  creator: Address;
-  virtual_token_reserves: Uint64Text;
-  virtual_quote_reserves: Uint64Text;
-  real_token_reserves: Uint64Text;
-  real_quote_reserves: Uint64Text;
-  fee_basis_points: Uint64Text;
-  creator_fee_basis_points: Uint64Text;
+  user: string;
+  timestamp: string;
+  virtual_sol_reserves: string;
+  virtual_token_reserves: string;
+  real_sol_reserves: string;
+  real_token_reserves: string;
+  fee_basis_points: string;
+  creator: string;
+  creator_fee_basis_points: string;
+  ix_name: string;
+  virtual_quote_reserves: string;
+  real_quote_reserves: string;
 }
 
-export interface CompleteEvent {
+export interface CreateEventMsg {
+  event: 'CreateEvent';
+  slot: number;
+  signature: string;
+  block_time: number | null;
+  chain_seq: number;
+  mint: string;
+  creator: string;
+  virtual_token_reserves: string;
+  virtual_quote_reserves: string;
+  real_token_reserves: string;
+  creator_fee_bps: string;
+  is_holder_reward: boolean;
+}
+
+export interface CompleteEventMsg {
   event: 'CompleteEvent';
   slot: number;
+  signature: string;
   block_time: number | null;
-  mint: Address;
-  user: Address;
+  chain_seq: number;
+  mint: string;
 }
 
-export type ReplayEvent = CreateEvent | TradeEvent | CompleteEvent;
+export type ChainEventMsg = TradeEventMsg | CreateEventMsg | CompleteEventMsg;
 
-export interface CurveMark {
-  mint: Address;
+export interface MarkRecord {
+  mint: string;
   slot: number;
-  virtual_token_reserves: Uint64Text;
-  virtual_quote_reserves: Uint64Text;
-  real_token_reserves: Uint64Text;
-  real_quote_reserves: Uint64Text;
+  virtual_token_reserves: string;
+  virtual_quote_reserves: string;
+  real_token_reserves: string;
+  real_quote_reserves: string;
 }
 
 export interface AccountPosition {
-  mint: Address;
-  token_amount: Uint64Text;
-  cost_lamports: Uint64Text;
+  mint: string;
+  token_amount: string;
+  cost_lamports: string;
 }
 
 export interface AccountSnapshot {
-  cash_lamports: Uint64Text;
+  cash_lamports: string;
   positions: AccountPosition[];
 }
 
-export interface FillNotice {
+export interface FillRecord {
   client_id: string;
-  mint: Address;
-  side: OrderSide;
+  mint: string;
+  side: 'buy' | 'sell';
   status: 'filled' | 'rejected' | 'failed';
   reason: string | null;
   decided_slot: number;
   slot: number;
-  quote_lamports: Uint64Text;
-  token_amount: Uint64Text;
-  fee_lamports: Uint64Text;
-  tx_fee_lamports: Uint64Text;
+  quote_lamports: string;
+  token_amount: string;
+  fee_lamports: string;
+  tx_fee_lamports: string;
   fee_fallback: boolean;
 }
 
-export interface BatchMessage {
+export interface BatchMsg {
   type: 'batch';
   seq: number;
   slot: number;
-  events: ReplayEvent[];
-  marks: CurveMark[];
-  fills: FillNotice[];
+  events: ChainEventMsg[];
+  marks: MarkRecord[];
+  fills: FillRecord[];
   account: AccountSnapshot;
 }
 
-export interface DoneMessage {
+export interface DoneMsg {
   type: 'done';
   seq: number;
   reason: 'end_of_data' | 'aborted';
   account: AccountSnapshot;
 }
 
+export interface BuyDraft {
+  side: 'buy';
+  mint: string;
+  quote_lamports: bigint;
+  max_slippage_bps: number;
+  client_id?: string;
+}
+
+export interface SellDraft {
+  side: 'sell';
+  mint: string;
+  token_amount: bigint;
+  max_slippage_bps: number;
+  client_id?: string;
+}
+
+export type DraftOrder = BuyDraft | SellDraft;
+
 export interface WireBuyOrder {
   side: 'buy';
   client_id: string;
-  mint: Address;
-  quote_lamports: Uint64Text;
+  mint: string;
+  quote_lamports: string;
   max_slippage_bps: number;
 }
 
 export interface WireSellOrder {
   side: 'sell';
   client_id: string;
-  mint: Address;
-  token_amount: Uint64Text;
+  mint: string;
+  token_amount: string;
   max_slippage_bps: number;
 }
 
 export type WireOrder = WireBuyOrder | WireSellOrder;
 
-export interface BuyIntent {
-  side: 'buy';
-  mint: Address;
-  quote_lamports: bigint;
-  max_slippage_bps: number;
-  client_id?: string;
-}
-
-export interface SellIntent {
-  side: 'sell';
-  mint: Address;
-  token_amount: bigint;
-  max_slippage_bps: number;
-  client_id?: string;
-}
-
-export type OrderIntent = BuyIntent | SellIntent;
-
-export interface CurveSnapshot {
-  mint: Address;
+export interface CurveBook {
+  mint: string;
   createdSlot: number | null;
-  virtualTokens: bigint;
+  virtualToken: bigint;
   virtualQuote: bigint;
-  realTokens: bigint;
+  realToken: bigint;
   realQuote: bigint;
   reservesSlot: number;
-  complete: boolean;
+  tradeCount: number;
+  completed: boolean;
+  feeBps: bigint;
 }
 
-export interface OpenHolding {
-  tokenAmount: bigint;
+export interface HoldingBook {
+  tokens: bigint;
   costLamports: bigint;
 }
 
-export interface InFlightOrder {
+export interface PendingEntry {
   order: WireOrder;
   seq: number;
   decidedSlot: number;
 }
 
-export interface ReplayStrategy {
-  onHello?(state: ReplayState): void;
-  onBatch(state: ReplayState, batch: BatchMessage): OrderIntent[];
-  onDone?(state: ReplayState, done: DoneMessage): void;
-}
-
-export class ReplayState {
-  readonly hello: HelloMessage;
+export class ReplayContext {
+  readonly hello: HelloMsg;
   seq = -1;
   slot = -1;
   cashLamports: bigint;
-  readonly holdings = new Map<Address, OpenHolding>();
-  readonly curves = new Map<Address, CurveSnapshot>();
-  readonly inFlight = new Map<string, InFlightOrder>();
-  private nextClientSeq = 1;
+  readonly holdings = new Map<string, HoldingBook>();
+  readonly curves = new Map<string, CurveBook>();
+  readonly pending = new Map<string, PendingEntry>();
+  readonly latestMarks = new Map<string, MarkRecord>();
+  #idCounter = 1;
+  readonly #defaultFeeBps: bigint;
+  readonly #txFee: bigint;
 
-  constructor(hello: HelloMessage) {
+  constructor(hello: HelloMsg) {
     this.hello = hello;
     this.cashLamports = BigInt(hello.capital.lamports);
+    this.#defaultFeeBps = BigInt(hello.fees.protocol_bps_fallback + hello.fees.creator_bps_fallback);
+    this.#txFee = BigInt(hello.fees.base_fee_lamports) + BigInt(hello.fees.priority_fee_lamports);
   }
 
   txFeeLamports(): bigint {
-    return BigInt(this.hello.fees.base_fee_lamports) + BigInt(this.hello.fees.priority_fee_lamports);
+    return this.#txFee;
   }
 
-  maxBuyLamports(mint: Address): bigint {
-    const c = this.curves.get(mint);
-    if (c === undefined || c.complete || c.realQuote <= 0n) return 0n;
-    return (c.realQuote * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS_DENOM;
+  defaultFeeBps(): bigint {
+    return this.#defaultFeeBps;
   }
 
-  committedPositions(): number {
-    const active = new Set<Address>(this.holdings.keys());
-    for (const item of this.inFlight.values()) {
-      if (item.order.side === 'buy') active.add(item.order.mint);
+  maxBuyLamports(mint: string): bigint {
+    const curve = this.curves.get(mint);
+    if (curve === undefined || curve.completed) return 0n;
+    const mark = this.latestMarks.get(mint);
+    const rq = mark !== undefined ? BigInt(mark.real_quote_reserves) : curve.realQuote;
+    const effectiveRq = rq < curve.realQuote ? rq : curve.realQuote;
+    return (effectiveRq * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS_SCALE;
+  }
+
+  committedOpenCount(): number {
+    const active = new Set<string>(this.holdings.keys());
+    for (const p of this.pending.values()) {
+      if (p.order.side === 'buy') active.add(p.order.mint);
     }
     return active.size;
   }
 
-  freeCashLamports(): bigint {
-    const txFee = this.txFeeLamports();
-    let free = this.cashLamports;
-    for (const item of this.inFlight.values()) {
-      free -= txFee;
-      if (item.order.side === 'buy') {
-        free -= BigInt(item.order.quote_lamports);
-      }
-    }
-    return free;
-  }
-
-  hasPendingOrder(mint: Address, side?: OrderSide): boolean {
-    for (const item of this.inFlight.values()) {
-      if (item.order.mint === mint && (side === undefined || item.order.side === side)) {
-        return true;
-      }
+  hasPendingOrder(mint: string): boolean {
+    for (const p of this.pending.values()) {
+      if (p.order.mint === mint) return true;
     }
     return false;
   }
 
-  applyBatch(batch: BatchMessage): void {
+  freeCashLamports(): bigint {
+    let free = this.cashLamports;
+    for (const p of this.pending.values()) {
+      free -= this.#txFee;
+      if (p.order.side === 'buy') free -= BigInt(p.order.quote_lamports);
+    }
+    return free;
+  }
+
+  estimateSellProceeds(mint: string, tokens: bigint): bigint {
+    if (tokens <= 0n) return 0n;
+    const mark = this.latestMarks.get(mint);
+    const curve = this.curves.get(mint);
+    let vt: bigint;
+    let vq: bigint;
+    let rq: bigint;
+    let feeBps = this.#defaultFeeBps;
+    if (mark !== undefined) {
+      vt = BigInt(mark.virtual_token_reserves);
+      vq = BigInt(mark.virtual_quote_reserves);
+      rq = BigInt(mark.real_quote_reserves);
+      if (curve !== undefined) feeBps = curve.feeBps;
+    } else if (curve !== undefined) {
+      vt = curve.virtualToken;
+      vq = curve.virtualQuote;
+      rq = curve.realQuote;
+      feeBps = curve.feeBps;
+    } else {
+      return 0n;
+    }
+    if (vt + tokens <= 0n) return 0n;
+    let gross = (tokens * vq) / (vt + tokens);
+    if (gross > rq) gross = rq;
+    const fee = (gross * feeBps + BPS_SCALE - 1n) / BPS_SCALE;
+    return gross > fee ? gross - fee : 0n;
+  }
+
+  estimatedEquityLamports(): bigint {
+    let eq = this.cashLamports;
+    for (const [mint, h] of this.holdings) {
+      eq += this.estimateSellProceeds(mint, h.tokens);
+    }
+    return eq;
+  }
+
+  applyBatch(batch: BatchMsg): void {
     this.seq = batch.seq;
     this.slot = batch.slot;
-    for (const fill of batch.fills) {
-      this.inFlight.delete(fill.client_id);
+    for (const f of batch.fills) {
+      this.pending.delete(f.client_id);
     }
-    this.syncAccount(batch.account);
-    for (const mark of batch.marks) {
-      const existing = this.curves.get(mark.mint);
-      if (existing !== undefined && mark.slot < existing.reservesSlot) continue;
-      const curve = existing ?? this.createCurve(mark.mint, null, mark.slot);
-      curve.virtualTokens = BigInt(mark.virtual_token_reserves);
-      curve.virtualQuote = BigInt(mark.virtual_quote_reserves);
-      curve.realTokens = BigInt(mark.real_token_reserves);
-      curve.realQuote = BigInt(mark.real_quote_reserves);
-      curve.reservesSlot = mark.slot;
+    this.#syncAccount(batch.account);
+    this.latestMarks.clear();
+    for (const m of batch.marks) {
+      this.latestMarks.set(m.mint, m);
+      const existing = this.curves.get(m.mint);
+      if (existing !== undefined && m.slot < existing.reservesSlot) continue;
+      const curve = existing ?? this.#ensureCurve(m.mint, null, m.slot);
+      curve.virtualToken = BigInt(m.virtual_token_reserves);
+      curve.virtualQuote = BigInt(m.virtual_quote_reserves);
+      curve.realToken = BigInt(m.real_token_reserves);
+      curve.realQuote = BigInt(m.real_quote_reserves);
+      curve.reservesSlot = m.slot;
     }
     for (const ev of batch.events) {
       if (ev.event === 'CreateEvent') {
-        const curve = this.createCurve(ev.mint, ev.slot, ev.slot);
-        curve.virtualTokens = BigInt(ev.virtual_token_reserves);
+        const curve = this.#ensureCurve(ev.mint, ev.slot, ev.slot);
+        curve.createdSlot = ev.slot;
+        curve.virtualToken = BigInt(ev.virtual_token_reserves);
         curve.virtualQuote = BigInt(ev.virtual_quote_reserves);
-        curve.realTokens = BigInt(ev.real_token_reserves);
+        curve.realToken = BigInt(ev.real_token_reserves);
         curve.realQuote = 0n;
+        const cFee = BigInt(ev.creator_fee_bps);
+        curve.feeBps = BigInt(this.hello.fees.protocol_bps_fallback) + (cFee > 0n ? cFee : BigInt(this.hello.fees.creator_bps_fallback));
       } else if (ev.event === 'TradeEvent') {
-        const curve = this.curves.get(ev.mint) ?? this.createCurve(ev.mint, null, ev.slot);
-        curve.virtualTokens = BigInt(ev.virtual_token_reserves);
+        const curve = this.curves.get(ev.mint) ?? this.#ensureCurve(ev.mint, null, ev.slot);
+        curve.virtualToken = BigInt(ev.virtual_token_reserves);
         curve.virtualQuote = BigInt(ev.virtual_quote_reserves);
-        curve.realTokens = BigInt(ev.real_token_reserves);
+        curve.realToken = BigInt(ev.real_token_reserves);
         curve.realQuote = BigInt(ev.real_quote_reserves);
         curve.reservesSlot = ev.slot;
-      } else if (ev.event === 'CompleteEvent') {
-        const curve = this.curves.get(ev.mint) ?? this.createCurve(ev.mint, null, ev.slot);
-        curve.complete = true;
+        curve.tradeCount += 1;
+        const pBps = BigInt(ev.fee_basis_points);
+        const cBps = BigInt(ev.creator_fee_basis_points);
+        if (pBps > 0n) curve.feeBps = pBps + cBps;
+      } else {
+        const curve = this.curves.get(ev.mint) ?? this.#ensureCurve(ev.mint, null, ev.slot);
+        curve.completed = true;
       }
     }
   }
 
-  applyDone(done: DoneMessage): void {
+  applyDone(done: DoneMsg): void {
     this.seq = done.seq;
-    this.syncAccount(done.account);
+    this.#syncAccount(done.account);
   }
 
-  encodeOrders(intents: readonly OrderIntent[]): WireOrder[] {
-    const cap = this.hello.caps.max_orders_per_batch;
-    const bounded = intents.length > cap ? intents.slice(0, cap) : intents;
-    const wire: WireOrder[] = [];
-    for (const intent of bounded) {
-      const slip = Math.max(0, Math.min(10_000, Math.trunc(intent.max_slippage_bps)));
-      const clientId = intent.client_id ?? `ord${this.nextClientSeq++}`;
-      if (intent.side === 'buy') {
-        if (intent.quote_lamports <= 0n || intent.quote_lamports > U64_LIMIT) continue;
-        wire.push({
+  finalizeOrders(drafts: readonly DraftOrder[]): WireOrder[] {
+    const limit = this.hello.caps.max_orders_per_batch;
+    const out: WireOrder[] = [];
+    for (let i = 0; i < drafts.length && out.length < limit; i++) {
+      const d = drafts[i]!;
+      const slip = Math.max(0, Math.min(10_000, Math.trunc(d.max_slippage_bps)));
+      const cid = d.client_id ?? `ord${this.#idCounter++}`;
+      if (d.side === 'buy') {
+        if (d.quote_lamports <= 0n) continue;
+        out.push({
           side: 'buy',
-          client_id: clientId,
-          mint: intent.mint,
-          quote_lamports: intent.quote_lamports.toString(),
+          client_id: cid,
+          mint: d.mint,
+          quote_lamports: d.quote_lamports.toString(),
           max_slippage_bps: slip,
         });
       } else {
-        if (intent.token_amount <= 0n || intent.token_amount > U64_LIMIT) continue;
-        wire.push({
+        if (d.token_amount <= 0n) continue;
+        out.push({
           side: 'sell',
-          client_id: clientId,
-          mint: intent.mint,
-          token_amount: intent.token_amount.toString(),
+          client_id: cid,
+          mint: d.mint,
+          token_amount: d.token_amount.toString(),
           max_slippage_bps: slip,
         });
       }
     }
-    return wire;
+    return out;
   }
 
   recordSubmitted(orders: readonly WireOrder[]): void {
     for (const order of orders) {
-      this.inFlight.set(order.client_id, {
+      this.pending.set(order.client_id, {
         order,
         seq: this.seq,
         decidedSlot: this.slot,
@@ -333,91 +393,99 @@ export class ReplayState {
     }
   }
 
-  private createCurve(mint: Address, createdSlot: number | null, slot: number): CurveSnapshot {
-    const curve: CurveSnapshot = {
+  #ensureCurve(mint: string, createdSlot: number | null, slot: number): CurveBook {
+    const curve: CurveBook = {
       mint,
       createdSlot,
-      virtualTokens: 0n,
+      virtualToken: 0n,
       virtualQuote: 0n,
-      realTokens: 0n,
+      realToken: 0n,
       realQuote: 0n,
       reservesSlot: slot,
-      complete: false,
+      tradeCount: 0,
+      completed: false,
+      feeBps: this.#defaultFeeBps,
     };
     this.curves.set(mint, curve);
     return curve;
   }
 
-  private syncAccount(account: AccountSnapshot): void {
+  #syncAccount(account: AccountSnapshot): void {
     this.cashLamports = BigInt(account.cash_lamports);
     this.holdings.clear();
-    for (const pos of account.positions) {
-      const amount = BigInt(pos.token_amount);
-      if (amount > 0n) {
-        this.holdings.set(pos.mint, {
-          tokenAmount: amount,
-          costLamports: BigInt(pos.cost_lamports),
+    for (const p of account.positions) {
+      const tokens = BigInt(p.token_amount);
+      if (tokens > 0n) {
+        this.holdings.set(p.mint, {
+          tokens,
+          costLamports: BigInt(p.cost_lamports),
         });
       }
     }
   }
 }
 
-async function* iterateJsonLines(stream: AsyncIterable<Uint8Array | string>): AsyncGenerator<string> {
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  const encoder = new TextEncoder();
-  let chunks: Uint8Array[] = [];
-  let pendingBytes = 0;
+export interface ReplayHandlers {
+  onHello?(ctx: ReplayContext): void;
+  onBatch(ctx: ReplayContext, batch: BatchMsg): DraftOrder[];
+  onDone?(ctx: ReplayContext, done: DoneMsg): void;
+}
 
-  const flushLine = (tail: Uint8Array): string => {
-    let full = tail;
+async function* decodeLines(stream: AsyncIterable<Uint8Array | string>): AsyncGenerator<string> {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let chunks: Uint8Array[] = [];
+  let total = 0;
+
+  const flush = (tail: Uint8Array): string => {
+    let raw = tail;
     if (chunks.length > 0) {
-      full = new Uint8Array(pendingBytes);
+      raw = new Uint8Array(total);
       let offset = 0;
-      for (const part of chunks) {
-        full.set(part, offset);
-        offset += part.byteLength;
+      for (const c of chunks) {
+        raw.set(c, offset);
+        offset += c.byteLength;
       }
-      full.set(tail, offset);
+      raw.set(tail, offset);
     }
     chunks = [];
-    pendingBytes = 0;
-    if (full.byteLength > 0 && full[full.byteLength - 1] === 0x0d) {
-      full = full.subarray(0, full.byteLength - 1);
+    total = 0;
+    if (raw.byteLength > 0 && raw[raw.byteLength - 1] === 0x0d) {
+      raw = raw.subarray(0, raw.byteLength - 1);
     }
-    return decoder.decode(full);
+    return decoder.decode(raw);
   };
 
-  for await (const raw of stream) {
-    const buf = typeof raw === 'string' ? encoder.encode(raw) : raw;
-    let cursor = 0;
-    while (cursor < buf.byteLength) {
-      const newlineAt = buf.indexOf(0x0a, cursor);
-      if (newlineAt === -1) break;
-      const slice = buf.subarray(cursor, newlineAt);
-      pendingBytes += slice.byteLength;
-      if (pendingBytes > MAX_INCOMING_LINE_BYTES) {
-        throw new Error(`Incoming protocol line exceeded ${MAX_INCOMING_LINE_BYTES} bytes`);
+  for await (const piece of stream) {
+    const bytes = typeof piece === 'string' ? encoder.encode(piece) : piece;
+    let pos = 0;
+    while (pos < bytes.byteLength) {
+      const nl = bytes.indexOf(0x0a, pos);
+      if (nl === -1) break;
+      const slice = bytes.subarray(pos, nl);
+      if (total + slice.byteLength > MAX_INPUT_LINE_BYTES) {
+        throw new Error(`Input line exceeds ${MAX_INPUT_LINE_BYTES} bytes`);
       }
-      yield flushLine(slice);
-      cursor = newlineAt + 1;
+      total += slice.byteLength;
+      yield flush(slice);
+      pos = nl + 1;
     }
-    if (cursor < buf.byteLength) {
-      const copy = new Uint8Array(buf.subarray(cursor));
-      pendingBytes += copy.byteLength;
-      if (pendingBytes > MAX_INCOMING_LINE_BYTES) {
-        throw new Error(`Incoming protocol line exceeded ${MAX_INCOMING_LINE_BYTES} bytes`);
+    if (pos < bytes.byteLength) {
+      const rem = new Uint8Array(bytes.subarray(pos));
+      total += rem.byteLength;
+      if (total > MAX_INPUT_LINE_BYTES) {
+        throw new Error(`Input line exceeds ${MAX_INPUT_LINE_BYTES} bytes`);
       }
-      chunks.push(copy);
+      chunks.push(rem);
     }
   }
-  if (pendingBytes > 0) {
-    yield flushLine(new Uint8Array(0));
+  if (total > 0) {
+    yield flush(new Uint8Array(0));
   }
 }
 
-function writeOutLine(text: string): Promise<void> | void {
-  const ok = process.stdout.write(text);
+function writeOut(chunk: string): Promise<void> | void {
+  const ok = process.stdout.write(chunk);
   if (!ok) {
     return new Promise<void>((resolve) => {
       process.stdout.once('drain', resolve);
@@ -425,37 +493,41 @@ function writeOutLine(text: string): Promise<void> | void {
   }
 }
 
-export async function runReplayBot(strategy: ReplayStrategy): Promise<void> {
+export async function runReplay(handlers: ReplayHandlers): Promise<ReplayContext | null> {
   const encoder = new TextEncoder();
-  let state: ReplayState | null = null;
+  let ctx: ReplayContext | null = null;
 
-  for await (const line of iterateJsonLines(process.stdin)) {
+  for await (const line of decodeLines(process.stdin)) {
     if (line.trim().length === 0) continue;
-    const msg = JSON.parse(line) as HelloMessage | BatchMessage | DoneMessage;
+    const msg = JSON.parse(line) as { type?: string };
     if (msg.type === 'hello') {
-      if (msg.protocol !== REPLAY_PROTOCOL) {
-        throw new Error(`Unsupported protocol: ${String(msg.protocol)}`);
+      const hello = msg as HelloMsg;
+      if (hello.protocol !== REPLAY_PROTOCOL) {
+        throw new Error(`Unsupported protocol: ${hello.protocol}`);
       }
-      state = new ReplayState(msg);
-      strategy.onHello?.(state);
+      ctx = new ReplayContext(hello);
+      handlers.onHello?.(ctx);
     } else if (msg.type === 'batch') {
-      if (state === null) throw new Error('Received batch before hello');
-      state.applyBatch(msg);
-      const intents = strategy.onBatch(state, msg);
-      const orders = state.encodeOrders(intents);
-      const payload = JSON.stringify({ type: 'reply', seq: msg.seq, orders });
-      if (encoder.encode(payload).byteLength > MAX_OUTGOING_LINE_BYTES) {
-        throw new Error(`Outgoing reply exceeded ${MAX_OUTGOING_LINE_BYTES} bytes`);
+      if (ctx === null) throw new Error('Received batch before hello');
+      const batch = msg as BatchMsg;
+      ctx.applyBatch(batch);
+      const drafts = handlers.onBatch(ctx, batch);
+      const orders = ctx.finalizeOrders(drafts);
+      const payload = JSON.stringify({ type: 'reply', seq: batch.seq, orders });
+      if (encoder.encode(payload).byteLength > MAX_REPLY_LINE_BYTES) {
+        throw new Error(`Reply at seq ${batch.seq} exceeds ${MAX_REPLY_LINE_BYTES} bytes`);
       }
-      state.recordSubmitted(orders);
-      await writeOutLine(`${payload}\n`);
+      ctx.recordSubmitted(orders);
+      await writeOut(`${payload}\n`);
     } else if (msg.type === 'done') {
-      if (state === null) throw new Error('Received done before hello');
-      state.applyDone(msg);
-      strategy.onDone?.(state, msg);
-      return;
+      if (ctx === null) throw new Error('Received done before hello');
+      const done = msg as DoneMsg;
+      ctx.applyDone(done);
+      handlers.onDone?.(ctx, done);
+      return ctx;
     } else {
-      throw new Error(`Unexpected harness message type`);
+      throw new Error(`Unknown harness message type: ${String(msg.type)}`);
     }
   }
+  return ctx;
 }
