@@ -28,13 +28,13 @@ interface RuntimeMetrics {
   lastSlot: number;
 }
 
-function createRuntimeConfig(): StrategyConfig {
+function createRuntimeConfig(): Readonly<StrategyConfig> {
   const config: StrategyConfig = { ...DEFAULT_CONFIG };
   validateConfig(config);
-  return config;
+  return Object.freeze(config);
 }
 
-function buildReplayBot(config: StrategyConfig): ReplayHandlers {
+function buildReplayBot(config: Readonly<StrategyConfig>): ReplayHandlers {
   const strategy = createSharpeStrategy(config);
   const metrics: RuntimeMetrics = { batches: 0, orders: 0, lastSlot: -1 };
 
@@ -60,13 +60,13 @@ function buildReplayBot(config: StrategyConfig): ReplayHandlers {
   };
 }
 
-async function run(): Promise<void> {
+async function bootstrap(): Promise<void> {
   const config = createRuntimeConfig();
   const bot = buildReplayBot(config);
   await runReplay(bot);
 }
 
-run().catch((err: unknown) => {
+bootstrap().catch((err: unknown) => {
   const msg = err instanceof Error ? err.message : String(err);
   console.error(`fatal replay error: ${msg}`);
   process.exitCode = 1;
